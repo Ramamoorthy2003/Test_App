@@ -1,41 +1,75 @@
 [app]
 
+# (str) Title of your application
 title = Silambam Scoreboard
-package.name = silambam
+
+# (str) Package name
+package.name = silambamscoreboard
+
+# (str) Package domain (needed for android packaging)
 package.domain = org.silambam
 
+# (str) Source code where the main.py lives
 source.dir = .
-source.include_exts = py,png,jpg,kv,atlas
 
-version = 1.0.0
+# (list) Source files to include
+source.include_exts = py,png,jpg,kv,atlas,wav
 
-# kivy pulls in sdl2 / audio automatically
-requirements = python3==3.11.9,hostpython3==3.11.9,kivy==2.3.0
+# (str) Application versioning
+version = 1.0
 
+# (list) Application requirements
+# pyjnius is needed for the Wi-Fi lock and IP detection
+requirements = python3,kivy,pyjnius,android
+
+# (str) Supported orientation (landscape, portrait or all)
 orientation = landscape
+
+# (bool) Indicate if the application should be fullscreen or not
 fullscreen = 1
 
-# keep the screen awake during a match
-android.wakelock = True
 
-# needed for the ESP32 TCP server on port 5005
-android.permissions = INTERNET,ACCESS_NETWORK_STATE,ACCESS_WIFI_STATE,WAKE_LOCK
+#
+# Android specific
+#
 
-android.api = 34
-android.minapi = 24
+# (list) Permissions - THIS is what fixes "network permission disabled"
+android.permissions = INTERNET,ACCESS_NETWORK_STATE,ACCESS_WIFI_STATE,CHANGE_WIFI_STATE,CHANGE_NETWORK_STATE,WAKE_LOCK,ACCESS_FINE_LOCATION,ACCESS_COARSE_LOCATION,NEARBY_WIFI_DEVICES
+
+# (int) Target Android API
+android.api = 33
+
+# (int) Minimum API your APK / AAB will support
+android.minapi = 21
+
+# (str) Android NDK version to use
 android.ndk = 25b
+
+# (bool) Automatically accept SDK license agreements
 android.accept_sdk_license = True
-android.archs = arm64-v8a,armeabi-v7a
+
+# (list) The Android archs to build for
+android.archs = arm64-v8a, armeabi-v7a
+
+# (bool) Enable AndroidX support
+android.enable_androidx = True
+
+# (bool) Allow Android auto backup
 android.allow_backup = True
 
-# allow plain (non-TLS) sockets on newer Android
-android.manifest.application_arguments = android:usesCleartextTraffic="true"
 
-# presplash / icon are optional - drop PNGs next to main.py and uncomment
-#icon.filename = %(source.dir)s/icon.png
-#presplash.filename = %(source.dir)s/presplash.png
+#
+# Python for android (p4a) specific
+#
+
+# (str) python-for-android branch to use
+p4a.branch = master
+
 
 [buildozer]
 
+# (int) Log level (0 = error only, 1 = info, 2 = debug (with command output))
 log_level = 2
+
+# (int) Display warning if buildozer is run as root (0 = False, 1 = True)
 warn_on_root = 1
