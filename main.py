@@ -32,6 +32,10 @@ Match rules
 
 ESP32 protocol (TCP, port 5005), one command per line:
   A:HIT   B:HIT   A:PENALTY   B:PENALTY
+  PING    (heartbeat - the app answers PONG so the ESP32 can verify the link)
+
+Status line at the bottom of the middle panel:
+  <phone ip>:5005  C:<clients> P:<pings received> H:<hit commands received> B:<bad lines>
 
 Android network permissions
 ---------------------------
@@ -305,7 +309,11 @@ def get_local_ip():
 
 
 class HitServer(threading.Thread):
-    """Accepts many ESP32 clients, pushes commands into a thread-safe queue."""
+    """Accepts many ESP32 clients, pushes commands into a thread-safe queue.
+    Replies PONG to PING so the ESP32 can verify the link is alive.
+
+    NOTE: attribute / method names deliberately avoid '_stop' and '_handle',
+    which are used internally by threading.Thread in newer Python versions."""
 
     def __init__(self, out_queue, port=TCP_PORT):
         threading.Thread.__init__(self)
@@ -314,8 +322,12 @@ class HitServer(threading.Thread):
         self.port = port
         self.status = 'starting'
         self.clients = 0
+        self.rx_hit = 0        # valid score commands received
+        self.rx_ping = 0       # heartbeats received
+        self.rx_bad = 0        # anything else received
+        self.last_bad = ''
         self._srv = None
-        self._stop = threading.Event()
+        self._stop_evt = threading.Event()
 
     def run(self):
         srv = None
@@ -338,19 +350,19 @@ class HitServer(threading.Thread):
                 except Exception:          # noqa: BLE001
                     pass
                 srv = None
-                if self._stop.wait(2.0):
+                if self._stop_evt.wait(2.0):
                     return
         if srv is None:
             return
 
-        while not self._stop.is_set():
+        while not self._stop_evt.is_set():
             try:
                 conn, _addr = srv.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
-            t = threading.Thread(target=self._handle, args=(conn,))
+            t = threading.Thread(target=self._client_loop, args=(conn,))
             t.daemon = True
             t.start()
         try:
@@ -358,16 +370,17 @@ class HitServer(threading.Thread):
         except Exception:                  # noqa: BLE001
             pass
 
-    def _handle(self, conn):
+    def _client_loop(self, conn):
         self.clients += 1
         buf = b''
         try:
             conn.settimeout(30.0)
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             except Exception:              # noqa: BLE001
                 pass
-            while not self._stop.is_set():
+            while not self._stop_evt.is_set():
                 try:
                     data = conn.recv(256)
                 except socket.timeout:
@@ -379,13 +392,13 @@ class HitServer(threading.Thread):
                 buf += data.replace(b'\r', b'\n')
                 while b'\n' in buf:
                     line, buf = buf.split(b'\n', 1)
-                    self._push(line)
+                    self._handle_line(conn, line)
                 # ESP32 sketches that forget the newline: accept an exact command
                 if len(buf) > 24:
                     buf = b''
                 elif buf:
                     if self._decode(buf) is not None:
-                        self._push(buf)
+                        self._handle_line(conn, buf)
                         buf = b''
         finally:
             self.clients = max(0, self.clients - 1)
@@ -393,6 +406,27 @@ class HitServer(threading.Thread):
                 conn.close()
             except Exception:              # noqa: BLE001
                 pass
+
+    def _handle_line(self, conn, raw):
+        try:
+            text = raw.decode('utf-8', 'ignore').strip().upper()
+        except Exception:                  # noqa: BLE001
+            return
+        if not text:
+            return
+        if text == 'PING':
+            self.rx_ping += 1
+            try:
+                conn.sendall(b'PONG\n')
+            except Exception:              # noqa: BLE001
+                pass
+            return
+        if text in VALID_COMMANDS:
+            self.rx_hit += 1
+            self.q.put(text)
+        else:
+            self.rx_bad += 1
+            self.last_bad = text
 
     @staticmethod
     def _decode(raw):
@@ -402,13 +436,8 @@ class HitServer(threading.Thread):
             return None
         return cmd if cmd in VALID_COMMANDS else None
 
-    def _push(self, raw):
-        cmd = self._decode(raw)
-        if cmd:
-            self.q.put(cmd)
-
     def stop(self):
-        self._stop.set()
+        self._stop_evt.set()
         try:
             if self._srv:
                 self._srv.close()
@@ -624,7 +653,7 @@ class SilambamApp(App):
 
         Clock.schedule_interval(self._tick, 1 / 30.0)
         Clock.schedule_interval(self._drain_queue, 1 / 30.0)
-        Clock.schedule_interval(self._net_status, 2.0)
+        Clock.schedule_interval(self._net_status, 1.0)
         return root
 
     def on_start(self):
@@ -688,10 +717,18 @@ class SilambamApp(App):
         row.add_widget(self.new_match_btn)
         col.add_widget(row)
 
+        # network status:  <ip>:5005  C:clients P:pings H:hits
         self.net_lbl = make_label('ESP32 server starting...', 12, DIM)
         self.net_lbl.size_hint_y = None
         self.net_lbl.height = dp(20)
         col.add_widget(self.net_lbl)
+
+        # last command received from an ESP32 and whether it scored
+        self.rx_lbl = make_label('RX: none yet', 12, GOLD)
+        self.rx_lbl.size_hint_y = None
+        self.rx_lbl.height = dp(20)
+        self.rx_lbl.shorten = True
+        col.add_widget(self.rx_lbl)
         return col
 
     # ---------------- round type helpers ----------------
@@ -1025,18 +1062,28 @@ class SilambamApp(App):
                 return
             handled += 1
             key, _, action = cmd.partition(':')
+            before = (self.score[key], self.penalties[key])
             if action in ('HIT', 'TOUCH'):
                 self.add_hit(key)              # manual=False -> always allowed, incl. Sudden Death
             elif action in ('PENALTY', 'FOUL'):
                 self.add_penalty(key)
+            after = (self.score[key], self.penalties[key])
+            if after != before:
+                self.rx_lbl.text = 'RX: %s  COUNTED' % cmd
+            else:
+                self.rx_lbl.text = 'RX: %s  NOT counted (state=%s)' % (cmd, self.state)
 
     def _net_status(self, _dt):
-        if self.server.status == 'listening':
-            self.net_lbl.text = 'ESP32  %s:%d   clients: %d' % (
-                get_local_ip(), TCP_PORT, self.server.clients)
-            self.net_lbl.color = GREEN if self.server.clients else DIM
+        s = self.server
+        if s.status == 'listening':
+            txt = '%s:%d  C:%d P:%d H:%d' % (
+                get_local_ip(), TCP_PORT, s.clients, s.rx_ping, s.rx_hit)
+            if s.rx_bad:
+                txt += ' B:%d' % s.rx_bad
+            self.net_lbl.text = txt
+            self.net_lbl.color = GREEN if s.clients else DIM
         else:
-            self.net_lbl.text = 'ESP32 %s' % self.server.status
+            self.net_lbl.text = 'ESP32 %s' % s.status
             self.net_lbl.color = GOLD
 
     # ---------------- settings ----------------
