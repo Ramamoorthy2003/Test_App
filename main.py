@@ -32,6 +32,12 @@ Match rules
 
 ESP32 protocol (TCP, port 5005), one command per line:
   A:HIT   B:HIT   A:PENALTY   B:PENALTY
+
+Android network permissions
+---------------------------
+  The permissions MUST also be declared in buildozer.spec (android.permissions).
+  This file additionally asks for the runtime ones at startup and holds a
+  Wi-Fi lock so the ESP32 connection is not dropped when the screen dims.
 """
 
 import math
@@ -97,6 +103,72 @@ COLOR_NAME = {'A': 'RED', 'B': 'BLUE'}
 
 # match states
 IDLE, RUNNING, PAUSED, BREAK, FINISHED = 'idle', 'running', 'paused', 'break', 'finished'
+
+
+# --------------------------------------------------------------------------- #
+#  ANDROID PERMISSIONS / WIFI
+# --------------------------------------------------------------------------- #
+
+# Everything the app needs for the ESP32 link. INTERNET / ACCESS_* / CHANGE_* /
+# WAKE_LOCK are "normal" permissions: they are granted automatically at install
+# time, but ONLY if they are listed in buildozer.spec. The last three are
+# runtime ("dangerous") permissions that Android asks the user about.
+ANDROID_PERMISSION_NAMES = (
+    'INTERNET',
+    'ACCESS_NETWORK_STATE',
+    'ACCESS_WIFI_STATE',
+    'CHANGE_WIFI_STATE',
+    'CHANGE_NETWORK_STATE',
+    'WAKE_LOCK',
+    'ACCESS_FINE_LOCATION',
+    'ACCESS_COARSE_LOCATION',
+    'NEARBY_WIFI_DEVICES',
+)
+
+_wifi_lock = None
+
+
+def request_android_permissions(callback=None):
+    """Ask Android for the network / Wi-Fi permissions. Safe no-op on desktop."""
+    if platform != 'android':
+        return
+    try:
+        from android.permissions import request_permissions, Permission
+        perms = []
+        for name in ANDROID_PERMISSION_NAMES:
+            perms.append(getattr(Permission, name, 'android.permission.' + name))
+        request_permissions(perms, callback)
+    except Exception as exc:               # noqa: BLE001 - never kill the app
+        print('[perm] request failed:', exc)
+
+
+def acquire_wifi_lock():
+    """Keep the Wi-Fi radio awake so the ESP32 TCP link does not drop."""
+    global _wifi_lock
+    if platform != 'android' or _wifi_lock is not None:
+        return
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass('org.kivy.android.PythonActivity')
+        Context = autoclass('android.content.Context')
+        WifiManager = autoclass('android.net.wifi.WifiManager')
+        wifi = PythonActivity.mActivity.getSystemService(Context.WIFI_SERVICE)
+        _wifi_lock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                                         'silambam_wifi_lock')
+        _wifi_lock.acquire()
+        print('[wifi] lock acquired')
+    except Exception as exc:               # noqa: BLE001
+        print('[wifi] lock failed:', exc)
+
+
+def release_wifi_lock():
+    global _wifi_lock
+    try:
+        if _wifi_lock is not None and _wifi_lock.isHeld():
+            _wifi_lock.release()
+    except Exception as exc:               # noqa: BLE001
+        print('[wifi] release failed:', exc)
+    _wifi_lock = None
 
 
 # --------------------------------------------------------------------------- #
@@ -175,16 +247,61 @@ for _p in ('A', 'B'):
         VALID_COMMANDS.add(_p + ':' + _c)
 
 
-def get_local_ip():
+def _android_interface_ip():
+    """IPv4 of the Wi-Fi / hotspot interface on Android (works without internet)."""
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.4)
-        s.connect(('8.8.8.8', 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
+        from jnius import autoclass
+        NetworkInterface = autoclass('java.net.NetworkInterface')
+        found = []
+        nets = NetworkInterface.getNetworkInterfaces()
+        while nets.hasMoreElements():
+            ni = nets.nextElement()
+            if ni.isLoopback() or not ni.isUp():
+                continue
+            name = ni.getName()
+            addrs = ni.getInetAddresses()
+            while addrs.hasMoreElements():
+                addr = addrs.nextElement()
+                host = addr.getHostAddress()
+                if ':' in host or addr.isLoopbackAddress():
+                    continue
+                found.append((name, host))
+        for prefix in ('wlan', 'swlan', 'ap', 'eth'):
+            for name, host in found:
+                if name.startswith(prefix):
+                    return host
+        if found:
+            return found[0][1]
+    except Exception as exc:               # noqa: BLE001
+        print('[net] interface scan failed:', exc)
+    return None
+
+
+def get_local_ip():
+    """Phone's IP that the ESP32 must connect to. Works on router Wi-Fi AND on a
+    phone hotspot (where there is no internet route)."""
+    if platform == 'android':
+        ip = _android_interface_ip()
+        if ip:
+            return ip
+    for target in ('8.8.8.8', '10.255.255.255', '192.168.43.1'):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.4)
+            s.connect((target, 80))
+            ip = s.getsockname()[0]
+            s.close()
+            if ip and ip != '0.0.0.0' and not ip.startswith('127.'):
+                return ip
+        except Exception:                  # noqa: BLE001
+            pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip and not ip.startswith('127.'):
+            return ip
     except Exception:                      # noqa: BLE001
-        return '0.0.0.0'
+        pass
+    return '0.0.0.0'
 
 
 class HitServer(threading.Thread):
@@ -201,16 +318,29 @@ class HitServer(threading.Thread):
         self._stop = threading.Event()
 
     def run(self):
-        try:
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind(('0.0.0.0', self.port))
-            srv.listen(8)
-            srv.settimeout(1.0)
-            self._srv = srv
-            self.status = 'listening'
-        except Exception as exc:           # noqa: BLE001
-            self.status = 'error: %s' % exc
+        srv = None
+        # retry a few times: right after install / permission grant the bind can fail once
+        for attempt in range(10):
+            try:
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(('0.0.0.0', self.port))
+                srv.listen(8)
+                srv.settimeout(1.0)
+                self._srv = srv
+                self.status = 'listening'
+                break
+            except Exception as exc:       # noqa: BLE001
+                self.status = 'error: %s' % exc
+                try:
+                    if srv:
+                        srv.close()
+                except Exception:          # noqa: BLE001
+                    pass
+                srv = None
+                if self._stop.wait(2.0):
+                    return
+        if srv is None:
             return
 
         while not self._stop.is_set():
@@ -233,6 +363,10 @@ class HitServer(threading.Thread):
         buf = b''
         try:
             conn.settimeout(30.0)
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:              # noqa: BLE001
+                pass
             while not self._stop.is_set():
                 try:
                     data = conn.recv(256)
@@ -452,6 +586,10 @@ class SilambamApp(App):
         Window.clearcolor = BG
         if platform not in ('android', 'ios'):
             Window.size = (1024, 576)          # desktop preview, landscape ratio
+        try:
+            Window.allow_screensaver = False   # keep the screen on during a match
+        except Exception:                      # noqa: BLE001
+            pass
 
         self.round_seconds = DEFAULT_ROUND_SECONDS
         self.state = IDLE
@@ -488,6 +626,18 @@ class SilambamApp(App):
         Clock.schedule_interval(self._drain_queue, 1 / 30.0)
         Clock.schedule_interval(self._net_status, 2.0)
         return root
+
+    def on_start(self):
+        # ask Android for the network / Wi-Fi permissions, then hold a Wi-Fi lock
+        request_android_permissions(self._on_permissions_result)
+        acquire_wifi_lock()
+
+    def _on_permissions_result(self, permissions, results):
+        try:
+            print('[perm] result:', list(zip(permissions, results)))
+        except Exception:                  # noqa: BLE001
+            pass
+        acquire_wifi_lock()
 
     def _build_center(self):
         col = Card(bg=PANEL_BG, orientation='vertical', padding=dp(10),
@@ -1020,9 +1170,11 @@ class SilambamApp(App):
         return True
 
     def on_resume(self):
+        acquire_wifi_lock()
         return True
 
     def on_stop(self):
+        release_wifi_lock()
         try:
             self.server.stop()
         except Exception:                  # noqa: BLE001
