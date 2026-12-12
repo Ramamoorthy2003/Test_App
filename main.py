@@ -12,38 +12,26 @@ Controls
                                        shows a one-time confirmation popup for Round 1 only)
   End Round ........................ force the current round to end (never locked)
   NEW MATCH ......................... reset everything (never locked)
-  SETTINGS .......................... change round duration (never locked)
+  SETTINGS .......................... round duration + vibration filter values (saved)
+  LOG ............................... live ESP32 / hit log (what was received and why it scored)
 
 Match rules
 -----------
-  * Rounds 1 & 2 each keep their OWN score (score resets to 0-0 at the start of
-    every round) and use the configurable round duration (Settings).
+  * Rounds 1 & 2 each keep their OWN score and use the Settings round duration.
   * Best of 2 rounds. If a player wins both, the match ends immediately after round 2.
-  * If rounds 1-2 are tied 1-1, ROUND 3 "EXTRA ROUND" starts - a normal, fully
-    scorable round, fixed at 30 seconds. Whoever scores more in it wins the match.
-  * If Round 3 also ends tied, ROUND 4 "SUDDEN DEATH" starts - fixed at 30 seconds.
-    In Sudden Death the first point scored wins the match instantly, and only
-    sensor (ESP32) hits can score - manual taps/buttons are shown but do nothing.
-    Nothing is locked in Sudden Death: End Round / New Match / Settings all work.
-  * If the Sudden Death clock runs out with no point scored, a coin-toss popup
-    appears - tap PLAYER A or PLAYER B to declare the winner.
-  * Every round-over / match-over popup shows the score as RED / BLUE (not A / B),
-    plus a running history of every round played and the running point total.
+  * If rounds 1-2 are tied 1-1, ROUND 3 "EXTRA ROUND" starts - fixed 30 seconds.
+  * If Round 3 also ends tied, ROUND 4 "SUDDEN DEATH" starts - fixed 30 seconds.
+    First point wins, and only sensor (ESP32) hits can score.
+  * If Sudden Death time runs out with no point, a coin-toss popup appears.
 
 ESP32 protocol (TCP, port 5005), one command per line:
-  A:HIT   B:HIT   A:PENALTY   B:PENALTY
-  PING    (heartbeat - the app answers PONG so the ESP32 can verify the link)
-
-Status line at the bottom of the middle panel:
-  <phone ip>:5005  C:<clients> P:<pings received> H:<hit commands received> B:<bad lines>
-
-Android network permissions
----------------------------
-  The permissions MUST also be declared in buildozer.spec (android.permissions).
-  This file additionally asks for the runtime ones at startup and holds a
-  Wi-Fi lock so the ESP32 connection is not dropped when the screen dims.
+  A:RAW <peak> <ring_ms> <solid 0|1>   copper touch + vibration numbers (vibration decided HERE)
+  A:HIT   B:HIT   A:PENALTY   B:PENALTY   (old firmware: score sent directly)
+  PING                                 heartbeat, the app answers PONG
 """
 
+import collections
+import json
 import math
 import os
 import queue
@@ -72,7 +60,7 @@ from kivy.uix.button import Button
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.label import Label
 from kivy.uix.modalview import ModalView
-from kivy.uix.textinput import TextInput
+from kivy.uix.scrollview import ScrollView
 from kivy.uix.widget import Widget
 from kivy.utils import platform
 
@@ -80,15 +68,14 @@ from kivy.utils import platform
 #  CONFIG / THEME
 # --------------------------------------------------------------------------- #
 
-DEFAULT_ROUND_SECONDS = 60
-ROUNDS_PER_MATCH = 2          # rounds 1-2 are the normal best-of
-EXTRA_ROUND_NO = ROUNDS_PER_MATCH + 1     # round 3 - normal scoring, fixed 30s
-SUDDEN_DEATH_ROUND_NO = ROUNDS_PER_MATCH + 2  # round 4 - first point wins, fixed 30s
-TIEBREAK_SECONDS = 30          # fixed duration for round 3 and round 4
-PENALTY_FLOOR_ZERO = True     # score never goes below 0
+ROUNDS_PER_MATCH = 2
+EXTRA_ROUND_NO = ROUNDS_PER_MATCH + 1
+SUDDEN_DEATH_ROUND_NO = ROUNDS_PER_MATCH + 2
+TIEBREAK_SECONDS = 30
+PENALTY_FLOOR_ZERO = True
 TCP_PORT = 5005
-DEBOUNCE_SECONDS = 0.25       # ignore a repeat score for the same player inside this window
-                               # (one physical touch = one point, no double-counting)
+DEBOUNCE_SECONDS = 0.25
+UI_BLOCK_SECONDS = 0.35        # ignore a second START tap this soon after the first
 
 BG        = (0.043, 0.055, 0.078, 1)
 PANEL_BG  = (0.078, 0.094, 0.129, 1)
@@ -105,18 +92,82 @@ DIM       = (0.569, 0.611, 0.678, 1)
 
 COLOR_NAME = {'A': 'RED', 'B': 'BLUE'}
 
-# match states
 IDLE, RUNNING, PAUSED, BREAK, FINISHED = 'idle', 'running', 'paused', 'break', 'finished'
+
+# --------------------------------------------------------------------------- #
+#  SETTINGS (vibration values live here, saved to settings.json)
+# --------------------------------------------------------------------------- #
+
+DEFAULT_SETTINGS = {
+    'round_seconds': 60,
+    'vib_filter': 1,        # 1 = use vibration rules, 0 = any solid copper touch scores
+    'good_min': 300,        # below = SOFT
+    'good_max': 2500,       # above = TOO HARD
+    'stick_min': 1500,      # stick clash: strength from ...
+    'stick_ring': 50,       # ... and ring time at least this (ms)
+    'helmet_min': 150,      # helmet: strength from ...
+    'helmet_max': 1400,     # ... up to this
+    'helmet_ring': 45,      # ... and ring time at least this (ms)
+}
+
+# key, label, step, min, max
+SETTING_SPECS = [
+    ('round_seconds', 'ROUND SECONDS (rounds 1 & 2)', 5, 5, 3600),
+    ('vib_filter', 'VIBRATION FILTER  (1 = on, 0 = off)', 1, 0, 1),
+    ('good_min', 'GOOD: minimum strength (soft below)', 50, 0, 4095),
+    ('good_max', 'GOOD: maximum strength (hard above)', 100, 0, 4095),
+    ('stick_min', 'STICK CLASH: strength from', 100, 0, 4095),
+    ('stick_ring', 'STICK CLASH: ring time (ms)', 5, 0, 500),
+    ('helmet_min', 'HELMET: strength from', 50, 0, 4095),
+    ('helmet_max', 'HELMET: strength up to', 50, 0, 4095),
+    ('helmet_ring', 'HELMET: ring time (ms)', 5, 0, 500),
+]
+
+
+def load_settings(folder):
+    data = dict(DEFAULT_SETTINGS)
+    try:
+        with open(os.path.join(folder, 'settings.json')) as f:
+            saved = json.load(f)
+        for k in DEFAULT_SETTINGS:
+            if k in saved:
+                data[k] = int(saved[k])
+    except Exception as exc:          # noqa: BLE001 - missing file is fine
+        print('[settings] using defaults:', exc)
+    return data
+
+
+def save_settings(folder, data):
+    try:
+        if not os.path.isdir(folder):
+            os.makedirs(folder)
+        with open(os.path.join(folder, 'settings.json'), 'w') as f:
+            json.dump(data, f)
+    except Exception as exc:          # noqa: BLE001
+        print('[settings] save failed:', exc)
+
+
+def judge_raw(peak, ring_ms, solid, cfg):
+    """Same order as the rules in the ESP32 sketch. Returns (score?, verdict text)."""
+    if not solid:
+        return False, 'chatter, ignored'
+    if not cfg['vib_filter']:
+        return True, 'copper touch (vibration filter OFF)'
+    if peak < cfg['good_min']:
+        return False, 'SOFT, no score'
+    if peak > cfg['good_max']:
+        return False, 'TOO HARD, no score'
+    if peak >= cfg['stick_min'] and ring_ms >= cfg['stick_ring']:
+        return False, 'STICK CLASH, blocked'
+    if cfg['helmet_min'] <= peak <= cfg['helmet_max'] and ring_ms >= cfg['helmet_ring']:
+        return False, 'HELMET / rubber, blocked'
+    return True, 'GOOD hit, SCORE'
 
 
 # --------------------------------------------------------------------------- #
 #  ANDROID PERMISSIONS / WIFI
 # --------------------------------------------------------------------------- #
 
-# Everything the app needs for the ESP32 link. INTERNET / ACCESS_* / CHANGE_* /
-# WAKE_LOCK are "normal" permissions: they are granted automatically at install
-# time, but ONLY if they are listed in buildozer.spec. The last three are
-# runtime ("dangerous") permissions that Android asks the user about.
 ANDROID_PERMISSION_NAMES = (
     'INTERNET',
     'ACCESS_NETWORK_STATE',
@@ -133,7 +184,6 @@ _wifi_lock = None
 
 
 def request_android_permissions(callback=None):
-    """Ask Android for the network / Wi-Fi permissions. Safe no-op on desktop."""
     if platform != 'android':
         return
     try:
@@ -142,12 +192,11 @@ def request_android_permissions(callback=None):
         for name in ANDROID_PERMISSION_NAMES:
             perms.append(getattr(Permission, name, 'android.permission.' + name))
         request_permissions(perms, callback)
-    except Exception as exc:               # noqa: BLE001 - never kill the app
+    except Exception as exc:          # noqa: BLE001
         print('[perm] request failed:', exc)
 
 
 def acquire_wifi_lock():
-    """Keep the Wi-Fi radio awake so the ESP32 TCP link does not drop."""
     global _wifi_lock
     if platform != 'android' or _wifi_lock is not None:
         return
@@ -160,8 +209,7 @@ def acquire_wifi_lock():
         _wifi_lock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF,
                                          'silambam_wifi_lock')
         _wifi_lock.acquire()
-        print('[wifi] lock acquired')
-    except Exception as exc:               # noqa: BLE001
+    except Exception as exc:          # noqa: BLE001
         print('[wifi] lock failed:', exc)
 
 
@@ -170,17 +218,16 @@ def release_wifi_lock():
     try:
         if _wifi_lock is not None and _wifi_lock.isHeld():
             _wifi_lock.release()
-    except Exception as exc:               # noqa: BLE001
+    except Exception as exc:          # noqa: BLE001
         print('[wifi] release failed:', exc)
     _wifi_lock = None
 
 
 # --------------------------------------------------------------------------- #
-#  SOUND SYNTH  (generates small .wav files at first launch)
+#  SOUND SYNTH
 # --------------------------------------------------------------------------- #
 
 def _write_wav(path, segments, sample_rate=22050):
-    """segments = [(freq_hz, duration_ms, volume 0-1), ...]  freq 0 = silence."""
     frames = bytearray()
     for freq, ms, vol in segments:
         n = max(1, int(sample_rate * ms / 1000.0))
@@ -188,7 +235,7 @@ def _write_wav(path, segments, sample_rate=22050):
             if freq <= 0:
                 frames += struct.pack('<h', 0)
                 continue
-            env = 1.0 - (i / float(n))          # linear decay, avoids clicks
+            env = 1.0 - (i / float(n))
             env = env * env
             s = vol * env * math.sin(2.0 * math.pi * freq * (i / float(sample_rate)))
             frames += struct.pack('<h', int(max(-1.0, min(1.0, s)) * 32000))
@@ -205,14 +252,11 @@ def _write_wav(path, segments, sample_rate=22050):
 SOUND_RECIPES = {
     'touch':   [(1180, 90, 0.55)],
     'penalty': [(320, 150, 0.55), (0, 40, 0), (240, 180, 0.55)],
-    # long referee-whistle style tone for "round over"
     'timeup':  [(2200, 1600, 0.65)],
 }
 
 
 class Audio(object):
-    """Generates + plays the beeps. Never raises: audio is optional."""
-
     def __init__(self, folder):
         self.sounds = {}
         try:
@@ -226,7 +270,7 @@ class Audio(object):
                 if snd:
                     snd.volume = 1.0
                     self.sounds[name] = snd
-        except Exception as exc:          # noqa: BLE001 - audio must never kill the app
+        except Exception as exc:      # noqa: BLE001
             print('[audio] disabled:', exc)
 
     def play(self, name):
@@ -237,7 +281,7 @@ class Audio(object):
             if snd.state == 'play':
                 snd.stop()
             snd.play()
-        except Exception as exc:          # noqa: BLE001
+        except Exception as exc:      # noqa: BLE001
             print('[audio] play failed:', exc)
 
 
@@ -252,7 +296,6 @@ for _p in ('A', 'B'):
 
 
 def _android_interface_ip():
-    """IPv4 of the Wi-Fi / hotspot interface on Android (works without internet)."""
     try:
         from jnius import autoclass
         NetworkInterface = autoclass('java.net.NetworkInterface')
@@ -276,14 +319,12 @@ def _android_interface_ip():
                     return host
         if found:
             return found[0][1]
-    except Exception as exc:               # noqa: BLE001
+    except Exception as exc:          # noqa: BLE001
         print('[net] interface scan failed:', exc)
     return None
 
 
 def get_local_ip():
-    """Phone's IP that the ESP32 must connect to. Works on router Wi-Fi AND on a
-    phone hotspot (where there is no internet route)."""
     if platform == 'android':
         ip = _android_interface_ip()
         if ip:
@@ -297,23 +338,20 @@ def get_local_ip():
             s.close()
             if ip and ip != '0.0.0.0' and not ip.startswith('127.'):
                 return ip
-        except Exception:                  # noqa: BLE001
+        except Exception:             # noqa: BLE001
             pass
     try:
         ip = socket.gethostbyname(socket.gethostname())
         if ip and not ip.startswith('127.'):
             return ip
-    except Exception:                      # noqa: BLE001
+    except Exception:                 # noqa: BLE001
         pass
     return '0.0.0.0'
 
 
 class HitServer(threading.Thread):
-    """Accepts many ESP32 clients, pushes commands into a thread-safe queue.
-    Replies PONG to PING so the ESP32 can verify the link is alive.
-
-    NOTE: attribute / method names deliberately avoid '_stop' and '_handle',
-    which are used internally by threading.Thread in newer Python versions."""
+    """Accepts ESP32 clients, pushes commands into a queue, keeps a log for the LOG screen.
+    NOTE: names avoid '_stop' and '_handle' (clash with threading.Thread internals)."""
 
     def __init__(self, out_queue, port=TCP_PORT):
         threading.Thread.__init__(self)
@@ -322,16 +360,32 @@ class HitServer(threading.Thread):
         self.port = port
         self.status = 'starting'
         self.clients = 0
-        self.rx_hit = 0        # valid score commands received
-        self.rx_ping = 0       # heartbeats received
-        self.rx_bad = 0        # anything else received
+        self.rx_hit = 0
+        self.rx_raw = 0
+        self.rx_ping = 0
+        self.rx_bad = 0
         self.last_bad = ''
         self._srv = None
         self._stop_evt = threading.Event()
+        self._log_lines = collections.deque(maxlen=400)
+        self._log_lock = threading.Lock()
 
+    # ---- log shared with the LOG screen ----
+    def log(self, msg):
+        with self._log_lock:
+            self._log_lines.append('%s  %s' % (time.strftime('%H:%M:%S'), msg))
+
+    def log_snapshot(self):
+        with self._log_lock:
+            return list(self._log_lines)
+
+    def clear_log(self):
+        with self._log_lock:
+            self._log_lines.clear()
+
+    # ---- server ----
     def run(self):
         srv = None
-        # retry a few times: right after install / permission grant the bind can fail once
         for attempt in range(10):
             try:
                 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -341,13 +395,14 @@ class HitServer(threading.Thread):
                 srv.settimeout(1.0)
                 self._srv = srv
                 self.status = 'listening'
+                self.log('server listening on port %d' % self.port)
                 break
-            except Exception as exc:       # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 self.status = 'error: %s' % exc
                 try:
                     if srv:
                         srv.close()
-                except Exception:          # noqa: BLE001
+                except Exception:     # noqa: BLE001
                     pass
                 srv = None
                 if self._stop_evt.wait(2.0):
@@ -357,28 +412,29 @@ class HitServer(threading.Thread):
 
         while not self._stop_evt.is_set():
             try:
-                conn, _addr = srv.accept()
+                conn, addr = srv.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
-            t = threading.Thread(target=self._client_loop, args=(conn,))
+            t = threading.Thread(target=self._client_loop, args=(conn, addr))
             t.daemon = True
             t.start()
         try:
             srv.close()
-        except Exception:                  # noqa: BLE001
+        except Exception:             # noqa: BLE001
             pass
 
-    def _client_loop(self, conn):
+    def _client_loop(self, conn, addr):
         self.clients += 1
+        self.log('ESP32 connected from %s' % addr[0])
         buf = b''
         try:
             conn.settimeout(30.0)
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            except Exception:              # noqa: BLE001
+            except Exception:         # noqa: BLE001
                 pass
             while not self._stop_evt.is_set():
                 try:
@@ -393,55 +449,74 @@ class HitServer(threading.Thread):
                 while b'\n' in buf:
                     line, buf = buf.split(b'\n', 1)
                     self._handle_line(conn, line)
-                # ESP32 sketches that forget the newline: accept an exact command
-                if len(buf) > 24:
+                if len(buf) > 40:
                     buf = b''
-                elif buf:
-                    if self._decode(buf) is not None:
-                        self._handle_line(conn, buf)
-                        buf = b''
+                elif buf and self._is_complete(buf):
+                    self._handle_line(conn, buf)
+                    buf = b''
         finally:
             self.clients = max(0, self.clients - 1)
+            self.log('ESP32 disconnected (%s)' % addr[0])
             try:
                 conn.close()
-            except Exception:              # noqa: BLE001
+            except Exception:         # noqa: BLE001
                 pass
+
+    @staticmethod
+    def _is_complete(raw):
+        try:
+            text = raw.decode('utf-8', 'ignore').strip().upper()
+        except Exception:             # noqa: BLE001
+            return False
+        return text in VALID_COMMANDS or text == 'PING'
 
     def _handle_line(self, conn, raw):
         try:
             text = raw.decode('utf-8', 'ignore').strip().upper()
-        except Exception:                  # noqa: BLE001
+        except Exception:             # noqa: BLE001
             return
         if not text:
             return
+
         if text == 'PING':
             self.rx_ping += 1
             try:
                 conn.sendall(b'PONG\n')
-            except Exception:              # noqa: BLE001
+            except Exception:         # noqa: BLE001
                 pass
             return
+
+        parts = text.split()
+        if len(parts) == 4 and parts[0] in ('A:RAW', 'B:RAW'):
+            try:
+                peak = int(parts[1])
+                ring = int(parts[2])
+                solid = parts[3] == '1'
+            except ValueError:
+                self.rx_bad += 1
+                self.last_bad = text
+                self.log('BAD line: %s' % text)
+                return
+            self.rx_raw += 1
+            self.q.put(('RAW', parts[0][0], peak, ring, solid))
+            return
+
         if text in VALID_COMMANDS:
             self.rx_hit += 1
             self.q.put(text)
-        else:
-            self.rx_bad += 1
-            self.last_bad = text
+            self.log('RX %s' % text)
+            return
 
-    @staticmethod
-    def _decode(raw):
-        try:
-            cmd = raw.decode('utf-8', 'ignore').strip().upper()
-        except Exception:                  # noqa: BLE001
-            return None
-        return cmd if cmd in VALID_COMMANDS else None
+        self.rx_bad += 1
+        self.last_bad = text
+        self.log('BAD line: %s' % text)
 
     def stop(self):
         self._stop_evt.set()
         try:
             if self._srv:
                 self._srv.close()
-        except Exception:                  # noqa: BLE001
+        except Exception:             # noqa: BLE001
             pass
 
 
@@ -450,8 +525,6 @@ class HitServer(threading.Thread):
 # --------------------------------------------------------------------------- #
 
 class Card(BoxLayout):
-    """BoxLayout with a rounded coloured background."""
-
     def __init__(self, bg=CARD_BG, radius=18, **kw):
         BoxLayout.__init__(self, **kw)
         self.base_bg = bg
@@ -463,9 +536,6 @@ class Card(BoxLayout):
     def _sync(self, *_a):
         self._rect.pos = self.pos
         self._rect.size = self.size
-
-    def set_bg(self, rgba):
-        self._col.rgba = rgba
 
     def flash(self, rgba, back=None):
         Animation.cancel_all(self._col)
@@ -495,14 +565,11 @@ def make_label(text, size, color=WHITE, bold=False, halign='center'):
 
 
 def popup(message, sub='', button_text=None, on_close=None,
-          auto_seconds=None, accent=GOLD,
-          sub_size=17, sub_color=DIM, sub_bold=False,
+          accent=GOLD, sub_size=17, sub_color=DIM, sub_bold=False,
           size_hint=(0.72, 0.64)):
-    """Centered modal. Either a button, or an auto-dismiss timer, or both."""
     view = ModalView(size_hint=size_hint, auto_dismiss=False,
                      background_color=(0, 0, 0, 0.75))
-    card = Card(bg=PANEL_BG, orientation='vertical',
-                padding=dp(18), spacing=dp(10))
+    card = Card(bg=PANEL_BG, orientation='vertical', padding=dp(18), spacing=dp(10))
     card.add_widget(make_label(message, 28, accent, bold=True))
     if sub:
         card.add_widget(make_label(sub, sub_size, sub_color, bold=sub_bold))
@@ -515,7 +582,8 @@ def popup(message, sub='', button_text=None, on_close=None,
         fired['done'] = True
         view.dismiss()
         if on_close:
-            on_close()
+            # run after this touch finishes, so the tap cannot leak into the screen below
+            Clock.schedule_once(lambda *_b: on_close(), 0)
 
     if button_text:
         row = BoxLayout(size_hint_y=None, height=dp(52), padding=[dp(40), 0])
@@ -523,8 +591,6 @@ def popup(message, sub='', button_text=None, on_close=None,
         card.add_widget(row)
     view.add_widget(card)
     view.open()
-    if auto_seconds:
-        Clock.schedule_once(close, auto_seconds)
     return view
 
 
@@ -571,19 +637,16 @@ class PlayerPanel(Card):
         self.pen_lbl.text = 'PENALTY  %d' % penalties
 
     def set_locked(self, locked):
-        """Grey out the score buttons when they can't currently score
-        (timer not running, or Sudden Death sensor-only mode)."""
         for btn in (self.touch_btn, self.penalty_btn):
             btn.disabled = locked
             btn.opacity = 0.35 if locked else 1
 
     def on_touch_down(self, touch):
-        # let the two buttons take the touch first
         if Card.on_touch_down(self, touch):
             return True
         if self.collide_point(*touch.pos):
             self.app.on_panel_tap(self.key)
-            return True                 # never bubbles up -> never pauses
+            return True
         return False
 
 
@@ -592,8 +655,6 @@ class PlayerPanel(Card):
 # --------------------------------------------------------------------------- #
 
 class RootLayout(FloatLayout):
-    """Any touch that no child consumed toggles pause/resume."""
-
     def on_touch_down(self, touch):
         if FloatLayout.on_touch_down(self, touch):
             return True
@@ -614,22 +675,23 @@ class SilambamApp(App):
     def build(self):
         Window.clearcolor = BG
         if platform not in ('android', 'ios'):
-            Window.size = (1024, 576)          # desktop preview, landscape ratio
+            Window.size = (1024, 576)
         try:
-            Window.allow_screensaver = False   # keep the screen on during a match
-        except Exception:                      # noqa: BLE001
+            Window.allow_screensaver = False
+        except Exception:             # noqa: BLE001
             pass
 
-        self.round_seconds = DEFAULT_ROUND_SECONDS
+        self.cfg = load_settings(self.user_data_dir)
         self.state = IDLE
         self.round_no = 1
         self.score = {'A': 0, 'B': 0}
         self.penalties = {'A': 0, 'B': 0}
         self.round_wins = {'A': 0, 'B': 0}
-        self.round_history = []            # [{'round':1,'a':x,'b':y}, ...]
+        self.round_history = []
         self._last_score_time = {'A': 0.0, 'B': 0.0}
         self._pause_view = None
-        self._match_started_once = False   # first-start popup shows only once per match
+        self._match_started_once = False
+        self._ui_block_until = 0.0
         self.remaining = float(self._round_duration())
 
         self.audio = Audio(self.user_data_dir)
@@ -657,35 +719,33 @@ class SilambamApp(App):
         return root
 
     def on_start(self):
-        # ask Android for the network / Wi-Fi permissions, then hold a Wi-Fi lock
         request_android_permissions(self._on_permissions_result)
         acquire_wifi_lock()
 
     def _on_permissions_result(self, permissions, results):
-        try:
-            print('[perm] result:', list(zip(permissions, results)))
-        except Exception:                  # noqa: BLE001
-            pass
         acquire_wifi_lock()
 
     def _build_center(self):
         col = Card(bg=PANEL_BG, orientation='vertical', padding=dp(10),
                    spacing=dp(4), size_hint_x=0.32)
 
-        top = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(6))
+        # top row: round name + LOG + SETTINGS
+        top = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
         self.round_lbl = make_label('ROUND 1', 17, GOLD, bold=True)
         self.round_lbl.shorten = True
         top.add_widget(self.round_lbl)
+        log_btn = make_button('LOG', CARD_BG, self.open_log, font_size=12)
+        log_btn.size_hint_x = None
+        log_btn.width = dp(56)
+        top.add_widget(log_btn)
         gear = make_button('SETTINGS', CARD_BG, self.open_settings, font_size=12)
         gear.size_hint_x = None
-        gear.width = dp(84)
+        gear.width = dp(96)
         top.add_widget(gear)
-        self.settings_btn = gear
         col.add_widget(top)
 
-        # fixed-height box for the clock so big digits never bleed into the
-        # round/settings row above or the status label below
-        time_box = BoxLayout(size_hint_y=None, height=dp(112))
+        # clock: fixed-height box, label centred inside it
+        time_box = BoxLayout(size_hint_y=None, height=dp(120))
         self.time_lbl = make_label('01:00', 58, WHITE, bold=True)
         time_box.add_widget(self.time_lbl)
         col.add_widget(time_box)
@@ -696,13 +756,11 @@ class SilambamApp(App):
         self.state_lbl.height = dp(22)
         col.add_widget(self.state_lbl)
 
-        # small persistent round-history strip
         self.history_lbl = make_label('', 12, DIM)
         self.history_lbl.size_hint_y = None
         self.history_lbl.height = dp(18)
         col.add_widget(self.history_lbl)
 
-        # flexible spacer absorbs any leftover vertical space
         col.add_widget(Widget(size_hint_y=1))
 
         self.start_btn = make_button('START', GREEN, self.on_start_button, font_size=22)
@@ -717,13 +775,12 @@ class SilambamApp(App):
         row.add_widget(self.new_match_btn)
         col.add_widget(row)
 
-        # network status:  <ip>:5005  C:clients P:pings H:hits
         self.net_lbl = make_label('ESP32 server starting...', 12, DIM)
         self.net_lbl.size_hint_y = None
         self.net_lbl.height = dp(20)
+        self.net_lbl.shorten = True
         col.add_widget(self.net_lbl)
 
-        # last command received from an ESP32 and whether it scored
         self.rx_lbl = make_label('RX: none yet', 12, GOLD)
         self.rx_lbl.size_hint_y = None
         self.rx_lbl.height = dp(20)
@@ -731,22 +788,20 @@ class SilambamApp(App):
         col.add_widget(self.rx_lbl)
         return col
 
-    # ---------------- round type helpers ----------------
+    # ---------------- round helpers ----------------
 
     @property
     def is_extra_round(self):
-        """Round 3: normal scoring, fixed 30s, decides the match outright."""
         return self.round_no == EXTRA_ROUND_NO
 
     @property
     def is_sudden_death(self):
-        """Round 4: fixed 30s, first point wins instantly, sensor-only scoring."""
         return self.round_no == SUDDEN_DEATH_ROUND_NO
 
     def _round_duration(self):
         if self.round_no in (EXTRA_ROUND_NO, SUDDEN_DEATH_ROUND_NO):
             return float(TIEBREAK_SECONDS)
-        return float(self.round_seconds)
+        return float(self.cfg['round_seconds'])
 
     def _history_text(self):
         lines = []
@@ -768,7 +823,7 @@ class SilambamApp(App):
             bits.append('%s: %d-%d' % (tag, h['a'], h['b']))
         self.history_lbl.text = '   '.join(bits)
 
-    # ---------------- sudden death (round 4) ----------------
+    # ---------------- sudden death ----------------
 
     def _check_sudden_death_result(self):
         if self.is_sudden_death and self.state == RUNNING and self.score['A'] != self.score['B']:
@@ -803,7 +858,8 @@ class SilambamApp(App):
 
         def choose(key):
             view.dismiss()
-            self._sudden_death_win(key, reason='Decided by coin toss')
+            Clock.schedule_once(
+                lambda *_b: self._sudden_death_win(key, reason='Decided by coin toss'), 0)
 
         row.add_widget(make_button('PLAYER A', RED, lambda: choose('A'), font_size=20))
         row.add_widget(make_button('PLAYER B', BLUE, lambda: choose('B'), font_size=20))
@@ -816,30 +872,31 @@ class SilambamApp(App):
     def add_hit(self, key, manual=False):
         if self.state != RUNNING:
             self._blip('Timer is not running')
-            return
+            return False
         if manual and self.is_sudden_death:
             self._blip('SUDDEN DEATH - sensor scoring only')
-            return
+            return False
         now = time.time()
         if now - self._last_score_time.get(key, 0.0) < DEBOUNCE_SECONDS:
-            return                                  # one tap = one point, ignore the bounce
+            return False
         self._last_score_time[key] = now
         self.score[key] += 1
         self.audio.play('touch')
         self._flash(key)
         self._refresh()
         self._check_sudden_death_result()
+        return True
 
     def add_penalty(self, key, manual=False):
         if self.state != RUNNING:
             self._blip('Timer is not running')
-            return
+            return False
         if manual and self.is_sudden_death:
             self._blip('SUDDEN DEATH - sensor scoring only')
-            return
+            return False
         now = time.time()
         if now - self._last_score_time.get(key, 0.0) < DEBOUNCE_SECONDS:
-            return
+            return False
         self._last_score_time[key] = now
         self.penalties[key] += 1
         self.score[key] -= 1
@@ -849,6 +906,7 @@ class SilambamApp(App):
         self._flash(key, penalty=True)
         self._refresh()
         self._check_sudden_death_result()
+        return True
 
     def _flash(self, key, penalty=False):
         panel = self.panel_a if key == 'A' else self.panel_b
@@ -867,7 +925,6 @@ class SilambamApp(App):
     def on_panel_tap(self, key):
         if self.state == RUNNING:
             self.add_hit(key, manual=True)
-        # while paused/idle a panel tap is deliberately ignored
 
     def on_background_tap(self):
         if self.state == RUNNING:
@@ -878,6 +935,11 @@ class SilambamApp(App):
     # ---------------- match flow ----------------
 
     def on_start_button(self):
+        now = time.time()
+        if now < self._ui_block_until:
+            return                    # double tap guard
+        self._ui_block_until = now + UI_BLOCK_SECONDS
+
         if self.state == IDLE:
             if self.round_no == 1 and not self._match_started_once:
                 self._show_first_start_popup()
@@ -893,6 +955,7 @@ class SilambamApp(App):
     def _show_first_start_popup(self):
         def begin():
             self._match_started_once = True
+            self._ui_block_until = time.time() + UI_BLOCK_SECONDS
             self.start_round()
 
         popup('SILAMBAM MATCH', 'Round 1 of %d  -  tap START to begin' % ROUNDS_PER_MATCH,
@@ -930,7 +993,6 @@ class SilambamApp(App):
         self._refresh()
 
     def end_round_manual(self):
-        # never locked - works in every round, including Sudden Death
         if self.state in (RUNNING, PAUSED):
             if self._pause_view:
                 self._pause_view.dismiss()
@@ -939,7 +1001,6 @@ class SilambamApp(App):
 
     def _end_round(self):
         if self.is_sudden_death:
-            # timer ran out (or End Round pressed) with no decisive point yet
             self._sudden_death_timeout()
             return
 
@@ -972,7 +1033,6 @@ class SilambamApp(App):
                 self._finish()
             return
 
-        # round_no == EXTRA_ROUND_NO (round 3)
         if a != b:
             winner = 'A' if a > b else 'B'
             self.round_wins[winner] += 1
@@ -984,7 +1044,6 @@ class SilambamApp(App):
                   accent=GOLD, sub_size=17, sub_color=WHITE, sub_bold=True)
 
     def _prepare_round(self):
-        """Advance to the next round but wait for a manual START press."""
         self.round_no += 1
         self.score = {'A': 0, 'B': 0}
         self.penalties = {'A': 0, 'B': 0}
@@ -1007,7 +1066,6 @@ class SilambamApp(App):
               sub_size=17, sub_color=WHITE, sub_bold=True)
 
     def confirm_new_match(self):
-        # never locked - works in every round, including Sudden Death
         if self.state in (RUNNING, PAUSED):
             if self._pause_view:
                 self._pause_view.dismiss()
@@ -1057,27 +1115,55 @@ class SilambamApp(App):
         handled = 0
         while handled < 20:
             try:
-                cmd = self.cmd_queue.get_nowait()
+                item = self.cmd_queue.get_nowait()
             except queue.Empty:
                 return
             handled += 1
+
+            if isinstance(item, tuple):
+                _tag, key, peak, ring, solid = item
+                self._handle_raw(key, peak, ring, solid)
+                continue
+
+            # old firmware: score already decided on the ESP32
+            cmd = item
             key, _, action = cmd.partition(':')
             before = (self.score[key], self.penalties[key])
             if action in ('HIT', 'TOUCH'):
-                self.add_hit(key)              # manual=False -> always allowed, incl. Sudden Death
+                self.add_hit(key)
             elif action in ('PENALTY', 'FOUL'):
                 self.add_penalty(key)
-            after = (self.score[key], self.penalties[key])
-            if after != before:
-                self.rx_lbl.text = 'RX: %s  COUNTED' % cmd
-            else:
-                self.rx_lbl.text = 'RX: %s  NOT counted (state=%s)' % (cmd, self.state)
+            changed = (self.score[key], self.penalties[key]) != before
+            result = 'COUNTED' if changed else 'NOT counted (state=%s)' % self.state
+            self.server.log('%s -> %s' % (cmd, result))
+            self.rx_lbl.text = 'RX %s  %s' % (cmd, result)
+
+    def _handle_raw(self, key, peak, ring, solid):
+        """ESP32 sent the raw touch numbers. The app decides with its own settings."""
+        should_score, verdict = judge_raw(peak, ring, solid, self.cfg)
+        detail = '%s:RAW peak=%d ring=%dms solid=%d -> %s' % (
+            key, peak, ring, 1 if solid else 0, verdict)
+
+        if not should_score:
+            self.server.log(detail)
+            self.rx_lbl.text = 'RX %s  %s' % (key, verdict)
+            return
+
+        counted = self.add_hit(key)
+        if counted:
+            result = 'COUNTED'
+        elif self.state != RUNNING:
+            result = 'NOT counted (state=%s)' % self.state
+        else:
+            result = 'NOT counted (debounce)'
+        self.server.log('%s | %s' % (detail, result))
+        self.rx_lbl.text = 'RX %s  %s' % (key, result)
 
     def _net_status(self, _dt):
         s = self.server
         if s.status == 'listening':
-            txt = '%s:%d  C:%d P:%d H:%d' % (
-                get_local_ip(), TCP_PORT, s.clients, s.rx_ping, s.rx_hit)
+            txt = '%s:%d  C:%d P:%d R:%d H:%d' % (
+                get_local_ip(), TCP_PORT, s.clients, s.rx_ping, s.rx_raw, s.rx_hit)
             if s.rx_bad:
                 txt += ' B:%d' % s.rx_bad
             self.net_lbl.text = txt
@@ -1086,70 +1172,126 @@ class SilambamApp(App):
             self.net_lbl.text = 'ESP32 %s' % s.status
             self.net_lbl.color = GOLD
 
-    # ---------------- settings ----------------
+    # ---------------- LOG screen ----------------
+
+    def open_log(self):
+        view = ModalView(size_hint=(0.92, 0.88), auto_dismiss=False,
+                         background_color=(0, 0, 0, 0.75))
+        card = Card(bg=PANEL_BG, orientation='vertical', padding=dp(12), spacing=dp(8))
+        card.add_widget(make_label('ESP32 / HIT LOG  (newest at bottom)', 17, GOLD, bold=True))
+
+        scroll = ScrollView(do_scroll_x=False)
+        text = Label(text='', font_size=sp(13), color=WHITE, halign='left',
+                     valign='top', size_hint_y=None, markup=False)
+        text.bind(width=lambda inst, w: setattr(inst, 'text_size', (w, None)))
+        text.bind(texture_size=lambda inst, ts: setattr(inst, 'height', ts[1]))
+        scroll.add_widget(text)
+        card.add_widget(scroll)
+
+        state = {'ev': None}
+
+        def refresh(*_a):
+            lines = self.server.log_snapshot()
+            text.text = '\n'.join(lines) if lines else (
+                'no events yet - start the ESP32 and hit the stick')
+            scroll.scroll_y = 0
+
+        def clear():
+            self.server.clear_log()
+            refresh()
+
+        def close():
+            if state['ev'] is not None:
+                state['ev'].cancel()
+            view.dismiss()
+
+        row = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
+        row.add_widget(make_button('CLEAR', GREY, clear, font_size=15))
+        row.add_widget(make_button('CLOSE', GREEN, close, font_size=17))
+        card.add_widget(row)
+
+        view.add_widget(card)
+        view.open()
+        refresh()
+        state['ev'] = Clock.schedule_interval(refresh, 0.5)
+
+    # ---------------- SETTINGS screen ----------------
+
+    def _apply_round_seconds(self):
+        if self.state in (IDLE, FINISHED) or self.remaining > self._round_duration():
+            self.remaining = self._round_duration()
+        self._refresh()
 
     def open_settings(self):
-        # never locked - works in every round, including Sudden Death
         was_running = self.state == RUNNING
         if was_running:
             self.state = PAUSED
             self._refresh()
 
-        view = ModalView(size_hint=(0.6, 0.62), auto_dismiss=False,
+        view = ModalView(size_hint=(0.72, 0.94), auto_dismiss=False,
                          background_color=(0, 0, 0, 0.75))
-        card = Card(bg=PANEL_BG, orientation='vertical',
-                    padding=dp(18), spacing=dp(10))
-        card.add_widget(make_label('ROUND DURATION (SECONDS)', 19, GOLD, bold=True))
-        card.add_widget(make_label('Applies to Rounds 1 & 2 only  -  Extra Round and\n'
-                                    'Sudden Death are always fixed at %ds' % TIEBREAK_SECONDS,
-                                    12, DIM))
+        card = Card(bg=PANEL_BG, orientation='vertical', padding=dp(14), spacing=dp(6))
+        card.add_widget(make_label('SETTINGS  (saved automatically)', 19, GOLD, bold=True))
 
-        ti = TextInput(text=str(self.round_seconds), multiline=False,
-                       input_filter='int', halign='center',
-                       font_size=sp(34), size_hint_y=None, height=dp(56),
-                       background_color=CARD_BG, foreground_color=WHITE,
-                       cursor_color=WHITE)
-        card.add_widget(ti)
+        scroll = ScrollView(do_scroll_x=False)
+        body = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(6))
+        body.bind(minimum_height=body.setter('height'))
+        value_labels = {}
 
-        quick = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
-        for secs in (30, 60, 90, 120):
-            quick.add_widget(make_button(str(secs), CARD_BG,
-                                         lambda s=secs: setattr(ti, 'text', str(s)),
-                                         font_size=15))
-        card.add_widget(quick)
+        def bump(key, step, lo, hi, sign):
+            v = max(lo, min(hi, self.cfg[key] + sign * step))
+            self.cfg[key] = v
+            value_labels[key].text = str(v)
+            save_settings(self.user_data_dir, self.cfg)
+            if key == 'round_seconds':
+                self._apply_round_seconds()
 
-        note = make_label('', 14, GOLD)
-        note.size_hint_y = None
-        note.height = dp(22)
-        card.add_widget(note)
+        for key, label, step, lo, hi in SETTING_SPECS:
+            row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(6))
+            row.add_widget(make_label(label, 13, WHITE, halign='left'))
 
-        def save():
-            try:
-                val = int(ti.text or 0)
-            except ValueError:
-                val = 0
-            if val < 5 or val > 3600:
-                note.text = 'Enter a value between 5 and 3600'
-                return
-            self.round_seconds = val
-            if self.state in (IDLE, FINISHED) or self.remaining > self._round_duration():
-                self.remaining = self._round_duration()
+            minus = make_button('-', CARD_BG,
+                                lambda k=key, s=step, l=lo, h=hi: bump(k, s, l, h, -1),
+                                font_size=20)
+            minus.size_hint_x = None
+            minus.width = dp(56)
+
+            val = make_label(str(self.cfg[key]), 18, GOLD, bold=True)
+            val.size_hint_x = None
+            val.width = dp(72)
+            value_labels[key] = val
+
+            plus = make_button('+', CARD_BG,
+                               lambda k=key, s=step, l=lo, h=hi: bump(k, s, l, h, 1),
+                               font_size=20)
+            plus.size_hint_x = None
+            plus.width = dp(56)
+
+            row.add_widget(minus)
+            row.add_widget(val)
+            row.add_widget(plus)
+            body.add_widget(row)
+
+        scroll.add_widget(body)
+        card.add_widget(scroll)
+
+        def reset():
+            self.cfg.update(DEFAULT_SETTINGS)
+            for k, lbl in value_labels.items():
+                lbl.text = str(self.cfg[k])
+            save_settings(self.user_data_dir, self.cfg)
+            self._apply_round_seconds()
+
+        def close():
             view.dismiss()
-            self._refresh()
             if was_running:
                 self.state = RUNNING
                 self._refresh()
 
-        def cancel():
-            view.dismiss()
-            if was_running:
-                self.state = RUNNING
-                self._refresh()
-
-        row = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
-        row.add_widget(make_button('CANCEL', GREY, cancel, font_size=17))
-        row.add_widget(make_button('SAVE', GREEN, save, font_size=17))
-        card.add_widget(row)
+        bottom = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
+        bottom.add_widget(make_button('RESET DEFAULTS', GREY, reset, font_size=15))
+        bottom.add_widget(make_button('CLOSE', GREEN, close, font_size=17))
+        card.add_widget(bottom)
 
         view.add_widget(card)
         view.open()
@@ -1224,7 +1366,7 @@ class SilambamApp(App):
         release_wifi_lock()
         try:
             self.server.stop()
-        except Exception:                  # noqa: BLE001
+        except Exception:             # noqa: BLE001
             pass
 
 
