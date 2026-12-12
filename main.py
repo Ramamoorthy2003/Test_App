@@ -28,6 +28,9 @@ ESP32 protocol (TCP, port 5005), one command per line:
   A:RAW <peak> <ring_ms> <solid 0|1>   copper touch + vibration numbers (vibration decided HERE)
   A:HIT   B:HIT   A:PENALTY   B:PENALTY   (old firmware: score sent directly)
   PING                                 heartbeat, the app answers PONG
+
+Auto discovery (UDP, port 5006): ESP32 broadcasts SILAMBAM_HELLO, the app answers
+SILAMBAM_APP. The ESP32 then connects to the phone's IP. No IP typing needed.
 """
 
 import collections
@@ -538,6 +541,55 @@ class HitServer(threading.Thread):
 
 
 # --------------------------------------------------------------------------- #
+#  AUTO DISCOVERY (UDP): ESP32 shouts SILAMBAM_HELLO, the app answers SILAMBAM_APP
+# --------------------------------------------------------------------------- #
+
+DISCOVERY_PORT = 5006
+DISCOVERY_REQ = b'SILAMBAM_HELLO'
+DISCOVERY_ANS = b'SILAMBAM_APP'
+
+
+class DiscoveryResponder(threading.Thread):
+    """Answers the ESP32 broadcast so the ESP32 learns this phone's IP by itself."""
+
+    def __init__(self):
+        threading.Thread.__init__(self)
+        self.daemon = True
+        self._stop_evt = threading.Event()
+        self.answered = 0
+
+    def run(self):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(('', DISCOVERY_PORT))
+            s.settimeout(1.0)
+        except Exception as exc:          # noqa: BLE001
+            print('[discover] bind failed:', exc)
+            return
+        while not self._stop_evt.is_set():
+            try:
+                data, addr = s.recvfrom(256)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if data.strip().startswith(DISCOVERY_REQ):
+                try:
+                    s.sendto(DISCOVERY_ANS, addr)
+                    self.answered += 1
+                except OSError:
+                    pass
+        try:
+            s.close()
+        except Exception:                 # noqa: BLE001
+            pass
+
+    def stop(self):
+        self._stop_evt.set()
+
+
+# --------------------------------------------------------------------------- #
 #  SMALL UI HELPERS
 # --------------------------------------------------------------------------- #
 
@@ -716,6 +768,8 @@ class SilambamApp(App):
         self.cmd_queue = queue.Queue()
         self.server = HitServer(self.cmd_queue, TCP_PORT)
         self.server.start()
+        self.discovery = DiscoveryResponder()
+        self.discovery.start()
 
         root = RootLayout()
         body = BoxLayout(orientation='horizontal', spacing=dp(10),
@@ -1390,6 +1444,10 @@ class SilambamApp(App):
         release_wifi_lock()
         try:
             self.server.stop()
+        except Exception:             # noqa: BLE001
+            pass
+        try:
+            self.discovery.stop()
         except Exception:             # noqa: BLE001
             pass
 
