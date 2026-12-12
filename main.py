@@ -295,6 +295,11 @@ for _p in ('A', 'B'):
         VALID_COMMANDS.add(_p + ':' + _c)
 
 
+def zones_text(mask):
+    zones = [str(i + 1) for i in range(5) if mask & (1 << i)]
+    return ('touching zones ' + ','.join(zones)) if zones else 'released'
+
+
 def _android_interface_ip():
     try:
         from jnius import autoclass
@@ -362,6 +367,7 @@ class HitServer(threading.Thread):
         self.clients = 0
         self.rx_hit = 0
         self.rx_raw = 0
+        self.zone_mask = {'A': 0, 'B': 0}     # live copper state per player
         self.rx_ping = 0
         self.rx_bad = 0
         self.last_bad = ''
@@ -499,6 +505,17 @@ class HitServer(threading.Thread):
                 return
             self.rx_raw += 1
             self.q.put(('RAW', parts[0][0], peak, ring, solid))
+            return
+
+        if len(parts) == 2 and parts[0] in ('A:MASK', 'B:MASK'):
+            try:
+                mask = int(parts[1])
+            except ValueError:
+                return
+            key = parts[0][0]
+            if mask != self.zone_mask[key]:
+                self.zone_mask[key] = mask
+                self.log('%s copper: %s' % (key, zones_text(mask)))
             return
 
         if text in VALID_COMMANDS:
@@ -730,13 +747,13 @@ class SilambamApp(App):
                    spacing=dp(4), size_hint_x=0.32)
 
         # top row: round name + LOG + SETTINGS
-        top = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
+        top = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(6))
         self.round_lbl = make_label('ROUND 1', 17, GOLD, bold=True)
         self.round_lbl.shorten = True
         top.add_widget(self.round_lbl)
-        log_btn = make_button('LOG', CARD_BG, self.open_log, font_size=12)
+        log_btn = make_button('MONITOR', CARD_BG, self.open_monitor, font_size=11)
         log_btn.size_hint_x = None
-        log_btn.width = dp(56)
+        log_btn.width = dp(84)
         top.add_widget(log_btn)
         gear = make_button('SETTINGS', CARD_BG, self.open_settings, font_size=12)
         gear.size_hint_x = None
@@ -745,7 +762,7 @@ class SilambamApp(App):
         col.add_widget(top)
 
         # clock: fixed-height box, label centred inside it
-        time_box = BoxLayout(size_hint_y=None, height=dp(120))
+        time_box = BoxLayout(size_hint_y=None, height=dp(84))
         self.time_lbl = make_label('01:00', 58, WHITE, bold=True)
         time_box.add_widget(self.time_lbl)
         col.add_widget(time_box)
@@ -765,10 +782,10 @@ class SilambamApp(App):
 
         self.start_btn = make_button('START', GREEN, self.on_start_button, font_size=22)
         self.start_btn.size_hint_y = None
-        self.start_btn.height = dp(54)
+        self.start_btn.height = dp(48)
         col.add_widget(self.start_btn)
 
-        row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
+        row = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(8))
         self.end_round_btn = make_button('End Round', GREY, self.end_round_manual, font_size=15)
         self.new_match_btn = make_button('NEW MATCH', CARD_BG, self.confirm_new_match, font_size=15)
         row.add_widget(self.end_round_btn)
@@ -777,13 +794,13 @@ class SilambamApp(App):
 
         self.net_lbl = make_label('ESP32 server starting...', 12, DIM)
         self.net_lbl.size_hint_y = None
-        self.net_lbl.height = dp(20)
+        self.net_lbl.height = dp(16)
         self.net_lbl.shorten = True
         col.add_widget(self.net_lbl)
 
         self.rx_lbl = make_label('RX: none yet', 12, GOLD)
         self.rx_lbl.size_hint_y = None
-        self.rx_lbl.height = dp(20)
+        self.rx_lbl.height = dp(16)
         self.rx_lbl.shorten = True
         col.add_widget(self.rx_lbl)
         return col
@@ -1174,11 +1191,15 @@ class SilambamApp(App):
 
     # ---------------- LOG screen ----------------
 
-    def open_log(self):
+    def open_monitor(self):
         view = ModalView(size_hint=(0.92, 0.88), auto_dismiss=False,
                          background_color=(0, 0, 0, 0.75))
         card = Card(bg=PANEL_BG, orientation='vertical', padding=dp(12), spacing=dp(8))
-        card.add_widget(make_label('ESP32 / HIT LOG  (newest at bottom)', 17, GOLD, bold=True))
+        card.add_widget(make_label('SERIAL MONITOR  (live, newest at bottom)', 17, GOLD, bold=True))
+        status = make_label('', 15, WHITE, bold=True)
+        status.size_hint_y = None
+        status.height = dp(30)
+        card.add_widget(status)
 
         scroll = ScrollView(do_scroll_x=False)
         text = Label(text='', font_size=sp(13), color=WHITE, halign='left',
@@ -1192,8 +1213,11 @@ class SilambamApp(App):
 
         def refresh(*_a):
             lines = self.server.log_snapshot()
+            s = self.server
+            status.text = 'A: %s    B: %s' % (zones_text(s.zone_mask['A']),
+                                             zones_text(s.zone_mask['B']))
             text.text = '\n'.join(lines) if lines else (
-                'no events yet - start the ESP32 and hit the stick')
+                'no events yet - start the ESP32 and touch the copper')
             scroll.scroll_y = 0
 
         def clear():
@@ -1228,7 +1252,7 @@ class SilambamApp(App):
             self.state = PAUSED
             self._refresh()
 
-        view = ModalView(size_hint=(0.72, 0.94), auto_dismiss=False,
+        view = ModalView(size_hint=(0.9, 0.9), auto_dismiss=False,
                          background_color=(0, 0, 0, 0.75))
         card = Card(bg=PANEL_BG, orientation='vertical', padding=dp(14), spacing=dp(6))
         card.add_widget(make_label('SETTINGS  (saved automatically)', 19, GOLD, bold=True))
